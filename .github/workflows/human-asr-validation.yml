@@ -39,27 +39,35 @@ jobs:
                   for k,y in enumerate(b,1):q.append(min(q[-1]+1,d[k]+1,d[k-1]+(x!=y)))
                   d=q
               return d[-1]
+          import zipfile,io
           results=[]
-          for dataset,config,split,field,offsets in [
-              ('Kukedlc/openslr61-es-ar-full','default','train','text',[0,500,1000,1500,2000,2500]),
-              ('google/fleurs','es_419','test','transcription',[0,50,100,150,200,250])]:
-              for offset in offsets:
-                  url='https://datasets-server.huggingface.co/rows?'+urllib.parse.urlencode(dict(dataset=dataset,config=config,split=split,offset=offset,length=1))
-                  r=json.loads(fetch(url))['rows'][0];row=r['row'];ref=row[field];a=fetch(row['audio'][0]['src'])
-                  Path('sample.input').write_bytes(a)
+          source='https://openslr.trmal.net/resources/61/'
+          z=zipfile.ZipFile(io.BytesIO(fetch(source+'es_weather_messages.zip')))
+          files={Path(n).stem:n for n in z.namelist() if n.lower().endswith('.wav')}
+          for dialect in ['ar','es']:
+              rows=[]
+              for line in fetch(source+'es_'+dialect+'_line_index_weather.tsv').decode('utf-8-sig').splitlines():
+                  fields=line.split('\t',1)
+                  if len(fields)!=2:continue
+                  key=Path(fields[0].strip()).stem
+                  if key in files and fields[1].strip():rows.append((key,fields[1].strip()))
+              assert len(rows)>=6, 'no indexed weather fixtures for '+dialect
+              for i in range(6):
+                  key,ref=rows[i*(len(rows)-1)//5]
+                  a=z.read(files[key]);Path('sample.input').write_bytes(a)
                   subprocess.run(['ffmpeg','-v','error','-y','-i','sample.input','-ar','16000','-ac','1','-c:a','pcm_s16le','sample.wav'],check=True)
                   for model in ('tiny','base','small'):
                       start=time.monotonic()
                       subprocess.run(['build/bin/whisper-cli','-m','models/'+model+'.bin','-f','sample.wav','-l','es','-t','2','-ng','-oj','-of','out','-np','-nf'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=180)
                       hyp=' '.join(s['text'].strip() for s in json.loads(Path('out.json').read_text())['transcription'])
                       ra,ha=norm(ref),norm(hyp);rc,hc=''.join(ra),''.join(ha)
-                      results.append(dict(dataset=dataset,row=offset,model=model,words=len(ra),errors=ed(ra,ha),chars=len(rc),char_errors=ed(rc,hc),seconds=round(time.monotonic()-start,3),audio_sha256=hashlib.sha256(a).hexdigest()))
+                      results.append(dict(dataset='OpenSLR61-weather-es-'+dialect,row=key,model=model,words=len(ra),errors=ed(ra,ha),chars=len(rc),char_errors=ed(rc,hc),seconds=round(time.monotonic()-start,3),audio_sha256=hashlib.sha256(a).hexdigest()))
           sums=[]
           for dataset in sorted(set(r['dataset'] for r in results)):
               for model in ('tiny','base','small'):
                   x=[r for r in results if r['dataset']==dataset and r['model']==model]
                   sums.append(dict(dataset=dataset,model=model,n=len(x),wer=sum(r['errors'] for r in x)/sum(r['words'] for r in x),cer=sum(r['char_errors'] for r in x)/sum(r['chars'] for r in x),seconds=sum(r['seconds'] for r in x)))
-          report={'method':'Fixed six rows per corpus; human recordings with source dataset text; read speech only, not representative conversational validation; corpus overlap not excluded','rows':results,'summary':sums}
+          report={'method':'Six equally spaced indexed messages per dialect from official OpenSLR61 weather archive, CC-BY-SA 4.0; read speech only; corpus overlap not excluded; no private audio','rows':results,'summary':sums}
           Path('evidence/benchmark.json').write_text(json.dumps(report,indent=2))
           print(json.dumps(sums))
           PY
