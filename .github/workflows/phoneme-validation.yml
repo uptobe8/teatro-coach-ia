@@ -1,0 +1,73 @@
+name: Offline phoneme model validation
+on:
+  push:
+    branches: [validation/offline-whisper-runtime]
+    paths: ['.github/workflows/phoneme-validation.yml']
+permissions:
+  contents: read
+jobs:
+  phonemes:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Export pinned Spanish acoustic phone model with dynamic int8 linear layers
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+          pip install 'transformers==4.49.0' 'huggingface-hub==0.29.3' 'safetensors==0.5.3' 'numpy==2.2.6'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg >/dev/null
+          mkdir -p "$RUNNER_TEMP/phoneme-bundle"
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import torch, json, pathlib, subprocess, hashlib, wave, numpy as np
+          from huggingface_hub import snapshot_download
+          from transformers import Wav2Vec2ForCTC
+          torch.set_num_threads(2)
+          p=pathlib.Path(snapshot_download('Cnam-LMSSC/wav2vec2-spanish-phonemizer',revision='4c60fe7',allow_patterns=['*.json','*.safetensors','README.md','LICENSE*']))
+          out=pathlib.Path('phoneme-bundle')
+          cfg=json.loads((p/'config.json').read_text())
+          vocab=json.loads((p/'vocab.json').read_text())
+          prep=json.loads((p/'preprocessor_config.json').read_text())
+          m=Wav2Vec2ForCTC.from_pretrained(str(p),local_files_only=True,attn_implementation='eager').eval()
+          class Wrapper(torch.nn.Module):
+              def __init__(self,m):super().__init__();self.m=m
+              def forward(self,x):return self.m(x,return_dict=False)[0]
+          model=Wrapper(m).eval()
+          quant=torch.ao.quantization.quantize_dynamic(model,{torch.nn.Linear},dtype=torch.qint8).eval()
+          with torch.inference_mode():
+              traced=torch.jit.trace(quant,torch.zeros(1,16000),check_trace=False)
+              for n in [24000,48000,96000]:
+                  t=torch.randn(1,n)
+                  z=traced(t);expected=quant(t)
+                  assert z.shape==expected.shape and torch.allclose(z,expected,atol=.05,rtol=.02)
+              torch.jit.save(traced,str(out/'phones.pt'))
+          info={'repo':'Cnam-LMSSC/wav2vec2-spanish-phonemizer','revision':p.name,'torch_version':torch.__version__,'license':'MIT (model card)','vocab':vocab,'blank_id':cfg['pad_token_id'],'conv_stride':cfg['conv_stride'],'conv_kernel':cfg['conv_kernel'],'preprocessor':prep}
+          (out/'metadata.json').write_text(json.dumps(info,ensure_ascii=False))
+          for voice,text in [('es-la','Hola, la casa está cerca.'),('es','La casa está cerca.'),('es-la','Yo te llamo mañana.')]:
+              subprocess.run(['espeak-ng','-v',voice,'-w','temp.wav',text],check=True)
+              subprocess.run(['ffmpeg','-v','error','-y','-i','temp.wav','-ac','1','-ar','16000','-f','f32le','temp.raw'],check=True)
+              a=np.fromfile('temp.raw',dtype='<f4')
+              a=(a-a.mean())/np.sqrt(a.var()+1e-7)
+              with torch.inference_mode(): ids=traced(torch.from_numpy(a)[None,:]).argmax(-1)[0].tolist()
+              inv={v:k for k,v in vocab.items()}
+              ids=[i for k,i in enumerate(ids) if (k==0 or ids[k-1]!=i) and i!=cfg['pad_token_id']]
+              print('SYNTHETIC_PHONE_TEST',voice,text,''.join(inv.get(i,'?') for i in ids))
+              assert len(ids)>2
+          if (p/'README.md').exists(): (out/'MODEL_CARD.md').write_bytes((p/'README.md').read_bytes())
+          with (out/'SHA256SUMS').open('w') as f:
+              for item in sorted(out.iterdir()):
+                  if item.name!='SHA256SUMS':
+                      with item.open('rb') as inp:f.write(hashlib.file_digest(inp,'sha256').hexdigest()+'  '+item.name+'\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spanish-phoneme-int8
+          path: ${{ runner.temp }}/phoneme-bundle/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
