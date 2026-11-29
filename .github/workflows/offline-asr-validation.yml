@@ -1,0 +1,66 @@
+name: Offline ASR compatibility fixture
+on:
+  push:
+    branches: [validation/offline-whisper-runtime]
+    paths: ['.github/workflows/offline-asr-validation.yml']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/offline-asr-validation.yml']
+permissions:
+  contents: read
+jobs:
+  offline-asr:
+    if: github.repository == 'uptobe8/teatro-coach-ia'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - name: Build upstream CPU-only Whisper and verify weights
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/asr-bundle"
+          cd "$RUNNER_TEMP"
+          git clone --depth 1 --branch v1.8.2 https://github.com/ggml-org/whisper.cpp.git whisper-src
+          cmake -S whisper-src -B whisper-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON
+          cmake --build whisper-build --target whisper-cli -j 2
+          install -m 755 whisper-build/bin/whisper-cli asr-bundle/
+          cp whisper-src/LICENSE asr-bundle/LICENSE-whisper.cpp
+          git -C whisper-src rev-parse HEAD > asr-bundle/source-commit.txt
+          curl --fail --location --retry 2 --max-time 120 https://huggingface.co/ggerganov/whisper.cpp/resolve/0b364b566045a405be7225ee1e415a073e04da77/ggml-tiny-q5_1.bin -o asr-bundle/model.bin
+          echo '2827a03e495b1ed3048ef28a6a4620537db4ee51  asr-bundle/model.bin' | sha1sum -c -
+          sha256sum asr-bundle/model.bin asr-bundle/whisper-cli > asr-bundle/SHA256SUMS
+          ldd asr-bundle/whisper-cli
+      - name: Execute real speech fixture with no network during inference
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg >/dev/null
+          espeak-ng -v es -s 135 -w speech.wav 'Hola, esta es una prueba de reconocimiento de voz.'
+          ffmpeg -v error -i speech.wav -ar 16000 -ac 1 -c:a pcm_s16le reference.wav
+          sudo unshare --net -- "$RUNNER_TEMP/asr-bundle/whisper-cli" -m "$RUNNER_TEMP/asr-bundle/model.bin" -f "$RUNNER_TEMP/reference.wav" -l es -t 2 -oj -of "$RUNNER_TEMP/asr-result" -np
+          python - <<'PY'
+          import json,re
+          from pathlib import Path
+          j=json.loads(Path('asr-result.json').read_text())
+          text=' '.join(s['text'] for s in j['transcription']).strip()
+          assert text, 'no actual transcription'
+          a=re.findall(r'\w+','Hola, esta es una prueba de reconocimiento de voz.'.casefold())
+          b=re.findall(r'\w+',text.casefold())
+          d=list(range(len(b)+1))
+          for i,x in enumerate(a,1):
+              row=[i]
+              for k,y in enumerate(b,1): row.append(min(row[-1]+1,d[k]+1,d[k-1]+int(x!=y)))
+              d=row
+          evidence={'reference':'Hola, esta es una prueba de reconocimiento de voz.','recognized':text,'wer':d[-1]/len(a),'fixture':'synthetic','native_chatgpt':'not_evaluated'}
+          print(json.dumps(evidence,ensure_ascii=False))
+          Path('asr-bundle/fixture-result.json').write_text(json.dumps(evidence,ensure_ascii=False))
+          PY
+      - name: Store upstream model and CPU runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-asr-fixture
+          path: ${{ runner.temp }}/asr-bundle/
+          retention-days: 1
+          if-no-files-found: error
